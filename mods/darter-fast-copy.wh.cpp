@@ -1109,7 +1109,7 @@ constexpr int kAskCount = 16;
 void HandleJob(Shared* sh, const Job& job) {
     // Opening each small source once more while others are copied takes about as
     // long as copying it. So only the first ones and bigger files are asked about
-    // here, all of them once one could not be removed. RemoveSource finds the rest.
+    // here, all of them once one could not be removed. CheckSource finds the rest.
     if (sh->move &&
         (sh->noStreams || sh->askAll || job.size >= kAskFirst || sh->asked++ < kAskCount) &&
         !CanMove(sh, job)) {
@@ -1572,7 +1572,7 @@ bool RemoveOpen(HANDLE h, DWORD attrs) {
         return false;
     FILE_DISPOSITION_INFO plain = {TRUE};
     if (attrs & FILE_ATTRIBUTE_READONLY) {
-        SetLastError(ERROR_ACCESS_DENIED);  // see RemoveSource
+        SetLastError(ERROR_ACCESS_DENIED);  // see RemoveThread
         return false;
     }
     return SetFileInformationByHandle(h, FileDispositionInfo, &plain, sizeof(plain)) != 0;
@@ -1610,8 +1610,22 @@ HANDLE OpenToWriteOut(const std::wstring& path) {
     if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_READONLY)) return h;
     SetFileAttributesW(path.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
     h = open();
+    const DWORD err = GetLastError();
     SetFileAttributesW(path.c_str(), attrs);
+    SetLastError(err);
     return h;
+}
+
+// Whether a copy has the write time of its source, as far as its file system can
+// tell: FAT keeps times in steps of 2 s and exFAT of 10 ms. A time that is not on
+// such a step has to be the same exactly.
+bool SameTime(const FILETIME& copy, const FILETIME& source) {
+    const uint64_t c = ((uint64_t)copy.dwHighDateTime << 32) | copy.dwLowDateTime;
+    const uint64_t w = ((uint64_t)source.dwHighDateTime << 32) | source.dwLowDateTime;
+    const uint64_t apart = c > w ? c - w : w - c;
+    for (uint64_t step : {20000000ull, 100000ull})
+        if (c % step == 0 && apart < step) return true;
+    return apart == 0;
 }
 
 // Windows writes small files to the disk a while after they were copied. Not
@@ -1647,7 +1661,7 @@ HANDLE CheckSource(Sources* s, const Arrived& a, DWORD* attrs) {
         if (Exists(src) && GetFileAttributesExW(Verbatim(dst).c_str(), GetFileExInfoStandard, &f) &&
             !(f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
             (((uint64_t)f.nFileSizeHigh << 32) | f.nFileSizeLow) == a.size &&
-            CompareFileTime(&f.ftLastWriteTime, &a.written) == 0) {
+            SameTime(f.ftLastWriteTime, a.written)) {
             Handle c(OpenToRemove(dst));
             if (c.Ok() && RemoveOpen(c.h, f.dwFileAttributes)) {
                 // Not "fresh": it is in that list already.
@@ -1667,6 +1681,11 @@ HANDLE CheckSource(Sources* s, const Arrived& a, DWORD* attrs) {
     }
     const std::wstring path = Verbatim(dst);
     Handle c(s->sh->flush ? OpenToWriteOut(path) : INVALID_HANDLE_VALUE);
+    // Others look into new files too, like an indexer.
+    for (int i = 0; s->sh->flush && i < 10 && !c.Ok() && Retryable(GetLastError()); i++) {
+        Sleep(50);
+        c.h = OpenToWriteOut(path);
+    }
     uint64_t size = ~0ull;
     LARGE_INTEGER n;
     WIN32_FILE_ATTRIBUTE_DATA f;
@@ -1680,7 +1699,7 @@ HANDLE CheckSource(Sources* s, const Arrived& a, DWORD* attrs) {
         s->Keep(src, L"The copy is not complete, so the source was kept: ");
         return nullptr;
     }
-    if (c.Ok() && !HandToDisk(c.h)) {
+    if (s->sh->flush && !(c.Ok() && HandToDisk(c.h))) {
         s->Keep(src, L"The copy could not be written out, so the source was kept: ");
         return nullptr;
     }
@@ -3001,10 +3020,16 @@ std::vector<std::wstring> HandToWindows(const std::vector<Fallback>& list, HWND 
     if (owner) op->SetOwnerWindow(owner);
     op->SetOperationFlags(flags);
     int queued = 0;
-    // Files of one folder come one after another, so its item is kept.
+    // The files of one folder one after another, so that its item is made once.
+    std::vector<const Fallback*> sorted;
+    for (const auto& f : list) sorted.push_back(&f);
+    std::stable_sort(sorted.begin(), sorted.end(), [](const Fallback* a, const Fallback* b) {
+        return a->destFolder < b->destFolder;
+    });
     std::wstring folder;
     IShellItem* dest = nullptr;
-    for (const auto& f : list) {
+    for (const Fallback* one : sorted) {
+        const Fallback& f = *one;
         if (!dest || f.destFolder != folder) {
             if (dest) dest->Release();
             dest = ItemFor(f.destFolder);
